@@ -330,6 +330,7 @@
   pci_bus_type
   perf_trace_buf_alloc
   perf_trace_run_bpf_submit
+  pfn_is_map_memory
   platform_device_add
   platform_device_alloc
   platform_device_del
@@ -354,6 +355,7 @@
   put_unused_fd
   queue_delayed_work_on
   queue_work_on
+  random_kmalloc_seed
   ___ratelimit
   _raw_spin_lock
   _raw_spin_lock_bh
@@ -1273,7 +1275,6 @@
 
 # required by virtio-media.ko
   frame_vector_to_pages
-  pfn_is_map_memory
   sg_alloc_table_from_pages_segment
   sg_nents
   v4l2_event_queue_fh
