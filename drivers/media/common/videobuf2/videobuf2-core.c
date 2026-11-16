@@ -1524,7 +1524,7 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			if (IS_ERR(mem_priv)) {
 				dprintk(q, 1, "failed to attach dmabuf\n");
 				ret = PTR_ERR(mem_priv);
-				goto err_put_planes;
+				goto err_put_vb2_buf;
 			}
 
 			vb->planes[plane].dbuf = planes[plane].dbuf;
@@ -1541,13 +1541,15 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			if (ret) {
 				dprintk(q, 1, "failed to map dmabuf for plane %d\n",
 					plane);
-				goto err_put_planes;
+				goto err_put_vb2_buf;
 			}
 			vb->planes[plane].dbuf_mapped = 1;
 		}
 	} else {
-		for (plane = 0; plane < vb->num_planes; ++plane)
+		for (plane = 0; plane < vb->num_planes; ++plane) {
 			dma_buf_put(planes[plane].dbuf);
+			planes[plane].dbuf = NULL;
+		}
 	}
 
 	/*
@@ -1582,14 +1584,15 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 
 	return 0;
 
+err_put_vb2_buf:
+	/* Release imported planes, then any references not yet transferred. */
+	__vb2_buf_dmabuf_put(vb);
 err_put_planes:
+	/* Validation failures leave the existing buffer and driver state intact. */
 	for (plane = 0; plane < vb->num_planes; ++plane) {
 		if (!IS_ERR_OR_NULL(planes[plane].dbuf))
 			dma_buf_put(planes[plane].dbuf);
 	}
-err_put_vb2_buf:
-	/* In case of errors, release planes that were already acquired */
-	__vb2_buf_dmabuf_put(vb);
 
 	return ret;
 }
