@@ -1386,8 +1386,8 @@ extern struct workqueue_struct *mm_percpu_wq;
 
 #ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
 /*
- * Bits 0-14 of mm->tlb_flush_batched record pending generations.
- * Bits 16-30 of mm->tlb_flush_batched bit record flushed generations.
+ * Used by the PTSHARE per-VMA counter in mm/ptshare.c:
+ * bits 0-14 record pending generations, bits 16-30 flushed generations.
  */
 #define TLB_FLUSH_BATCH_FLUSHED_SHIFT	16
 #define TLB_FLUSH_BATCH_PENDING_MASK			\
