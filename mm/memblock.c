@@ -2557,6 +2557,33 @@ static unsigned long __init __free_memory_core(phys_addr_t start,
 	return end_pfn - start_pfn;
 }
 
+/*
+ * init_on_free only zeroes the whole pages released to the page allocator.
+ * Zero the rest of a free range too: the parts of pages shared with reserved
+ * memory, which are never released.
+ */
+static void __init memblock_zero_partial_pages(phys_addr_t start,
+					       phys_addr_t end)
+{
+	phys_addr_t head_end, tail_start;
+
+	if (!want_init_on_free())
+		return;
+
+	/* only lowmem is covered by the linear map */
+	end = min(end, PFN_PHYS(max_low_pfn));
+	if (start >= end)
+		return;
+
+	head_end = min(ALIGN(start, PAGE_SIZE), end);
+	tail_start = max(ALIGN_DOWN(end, PAGE_SIZE), head_end);
+
+	if (head_end > start)
+		memzero_explicit(__va(start), head_end - start);
+	if (end > tail_start)
+		memzero_explicit(__va(tail_start), end - tail_start);
+}
+
 static void __init memmap_init_reserved_pages(void)
 {
 	struct memblock_region *region;
@@ -2622,8 +2649,10 @@ static unsigned long __init free_low_memory_core_early(void)
 	 *  low ram will be on Node1
 	 */
 	for_each_free_mem_range(i, NUMA_NO_NODE, MEMBLOCK_NONE, &start, &end,
-				NULL)
+				NULL) {
+		memblock_zero_partial_pages(start, end);
 		count += __free_memory_core(start, end);
+	}
 
 	return count;
 }
