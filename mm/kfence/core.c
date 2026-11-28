@@ -884,6 +884,13 @@ void __init kfence_alloc_pool_and_metadata(void)
 		return;
 
 	/*
+	 * A pool preallocated by the arch code is not zeroed, unlike a pool
+	 * from memblock_alloc() below.
+	 */
+	if (__kfence_pool)
+		memzero_explicit(__kfence_pool, KFENCE_POOL_SIZE);
+
+	/*
 	 * If KASAN hardware tags are enabled, disable KFENCE, because it
 	 * does not support MTE yet.
 	 */
