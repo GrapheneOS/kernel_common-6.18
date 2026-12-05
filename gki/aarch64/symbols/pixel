@@ -1390,6 +1390,7 @@
   iova_domain_init_rcaches
   ip_send_check
   iput
+  ipv6_find_hdr
   __irq_alloc_descs
   __irq_apply_affinity_hint
   irq_check_status_bit

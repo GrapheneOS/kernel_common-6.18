@@ -1326,6 +1326,7 @@
   ethtool_virtdev_set_link_ksettings
   flow_keys_basic_dissector
   __folio_put
+  ipv6_find_hdr
   jiffies_to_usecs
   __napi_alloc_frag_align
   napi_alloc_skb
