@@ -69,18 +69,24 @@ static ktime_t curr_monotime; /* monotonic time after last suspend */
 static ktime_t last_stime; /* monotonic boottime offset before last suspend */
 static ktime_t curr_stime; /* monotonic boottime offset after last suspend */
 
+static const char *dup_irq_name(struct irq_desc *desc)
+{
+	if (!desc)
+		return default_irq_name;
+
+	lockdep_assert_held(&desc->lock);
+	if (!desc->action || !desc->action->name)
+		return default_irq_name;
+
+	return kstrdup_const(desc->action->name, GFP_ATOMIC | __GFP_NOWARN) ?:
+		default_irq_name;
+}
+
 static void init_node(struct wakeup_irq_node *p, int irq)
 {
-	struct irq_desc *desc;
-
 	INIT_LIST_HEAD(&p->siblings);
 
 	p->irq = irq;
-	desc = irq_to_desc(irq);
-	if (desc && desc->action && desc->action->name)
-		p->irq_name = desc->action->name;
-	else
-		p->irq_name = default_irq_name;
 }
 
 static struct wakeup_irq_node *create_node(int irq)
@@ -103,11 +109,17 @@ static void delete_list(struct list_head *head)
 	while (!list_empty(head)) {
 		n = list_first_entry(head, struct wakeup_irq_node, siblings);
 		list_del(&n->siblings);
+		kfree_const(n->irq_name);
 		kmem_cache_free(wakeup_irq_nodes_cache, n);
 	}
 }
 
-static bool add_sibling_node_sorted(struct list_head *head, int irq)
+/*
+ * Hard IRQ callers pass NULL and hold desc->lock. Threaded callers pass
+ * a copy of the name. Only a new node takes ownership of that copy.
+ */
+static bool add_sibling_node_sorted(struct list_head *head, int irq,
+				    const char **threaded_name)
 {
 	struct wakeup_irq_node *n = NULL;
 	struct list_head *predecessor = head;
@@ -127,6 +139,10 @@ static bool add_sibling_node_sorted(struct list_head *head, int irq)
 
 	n = create_node(irq);
 	if (n) {
+		if (threaded_name)
+			n->irq_name = no_free_ptr(*threaded_name);
+		else
+			n->irq_name = dup_irq_name(irq_to_desc(irq));
 		list_add(&n->siblings, predecessor);
 		return true;
 	}
@@ -165,12 +181,29 @@ void log_irq_wakeup_reason(int irq)
 	}
 
 	if (find_node_in_list(&parent_irqs, irq) == NULL)
-		add_sibling_node_sorted(&leaf_irqs, irq);
+		add_sibling_node_sorted(&leaf_irqs, irq, NULL);
 
 	wakeup_reason = RESUME_IRQ;
 	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 }
 
+DEFINE_FREE(free_irq_name, const char *, kfree_const(_T))
+
+/* Avoid taking desc->lock under wakeup_reason_lock in the threaded path. */
+static const char *dup_threaded_irq_name(int irq)
+{
+	struct irq_desc *desc;
+
+	guard(rcu)();
+	desc = irq_to_desc(irq);
+	if (!desc)
+		return default_irq_name;
+
+	guard(raw_spinlock_irqsave)(&desc->lock);
+	return dup_irq_name(desc);
+}
+
+/* Callers must not hold the child IRQ's descriptor lock. */
 void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 {
 	struct wakeup_irq_node *parent;
@@ -186,6 +219,8 @@ void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 	if (!capture_reasons)
 		return;
 
+	const char *name __free(free_irq_name) = dup_threaded_irq_name(irq);
+
 	spin_lock_irqsave(&wakeup_reason_lock, flags);
 
 	if (wakeup_reason == RESUME_ABNORMAL || wakeup_reason == RESUME_ABORT) {
@@ -200,13 +235,13 @@ void log_threaded_irq_wakeup_reason(int irq, int parent_irq)
 
 	parent = find_node_in_list(&parent_irqs, parent_irq);
 	if (parent != NULL)
-		add_sibling_node_sorted(&leaf_irqs, irq);
+		add_sibling_node_sorted(&leaf_irqs, irq, &name);
 	else {
 		parent = find_node_in_list(&leaf_irqs, parent_irq);
 		if (parent != NULL) {
 			list_del_init(&parent->siblings);
 			list_add_tail(&parent->siblings, &parent_irqs);
-			add_sibling_node_sorted(&leaf_irqs, irq);
+			add_sibling_node_sorted(&leaf_irqs, irq, &name);
 		}
 	}
 
