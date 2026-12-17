@@ -215,6 +215,7 @@
   _dev_err
   dev_err_probe
   devfreq_add_device
+  devfreq_cooling_em_register
   devfreq_cooling_unregister
   devfreq_recommended_opp
   devfreq_register_opp_notifier
@@ -287,6 +288,7 @@
   devm_gpiod_put
   devm_hwmon_device_register_with_groups
   devm_hwmon_device_register_with_info
+  devm_i2c_new_dummy_device
   devm_iio_device_alloc
   __devm_iio_device_register
   devm_input_allocate_device
@@ -302,6 +304,8 @@
   devm_mbox_controller_register
   devm_memremap
   devm_mfd_add_devices
+  devm_mipi_dsi_attach
+  devm_mipi_dsi_device_register_full
   devm_mmc_alloc_host
   devm_nvmem_register
   devm_of_clk_add_hw_provider
@@ -427,6 +431,7 @@
   down_write
   driver_register
   driver_unregister
+  drm_atomic_add_affected_planes
   drm_atomic_bridge_chain_post_disable
   drm_atomic_bridge_chain_pre_enable
   drm_atomic_get_connector_state
@@ -466,9 +471,12 @@
   drm_bridge_add
   drm_bridge_attach
   drm_bridge_edid_read
+  drm_bridge_get
   drm_bridge_hpd_disable
   drm_bridge_hpd_enable
+  drm_bridge_hpd_notify
   drm_bridge_is_panel
+  drm_bridge_put
   drm_bridge_remove
   drm_color_ctm_s31_32_to_qm_n
   drm_compat_ioctl
@@ -525,6 +533,7 @@
   drm_edid_raw
   drm_edid_read
   drm_edid_read_base_block
+  drm_edid_read_custom
   drm_edid_read_ddc
   drm_edid_to_sad
   drm_edid_valid
@@ -579,6 +588,8 @@
   drm_object_attach_property
   drm_object_property_set_value
   drm_of_component_match_add
+  drm_of_get_data_lanes_count
+  drm_of_get_dsi_bus
   drm_open
   drm_panel_add
   drm_panel_add_follower
@@ -600,6 +611,7 @@
   drm_prime_sg_to_page_array
   drm_printf
   __drm_printfn_dbg
+  drm_probe_ddc
   drm_property_create_enum
   drm_read
   drm_release
@@ -1196,6 +1208,7 @@
   pm_runtime_forbid
   pm_runtime_force_resume
   pm_runtime_force_suspend
+  pm_runtime_get_if_active
   pm_runtime_get_if_in_use
   __pm_runtime_idle
   pm_runtime_no_callbacks
@@ -1434,6 +1447,7 @@
   sg_init_table
   __sg_page_iter_next
   __sg_page_iter_start
+  sha1
   shrinker_alloc
   shrinker_free
   shrinker_register

@@ -348761,6 +348761,11 @@ function {
   parameter_id: 0x3e10b518
 }
 function {
+  id: 0x21bbc384
+  return_type_id: 0x2fa7f388
+  parameter_id: 0x0258f96e
+}
+function {
   id: 0x221b39b7
   return_type_id: 0x1fc34bc2
   parameter_id: 0xbdd18903
@@ -430856,6 +430861,15 @@ elf_symbol {
   full_name: "drm_of_get_data_lanes_count_ep"
 }
 elf_symbol {
+  id: 0xc3dad4e3
+  name: "drm_of_get_dsi_bus"
+  is_defined: true
+  symbol_type: FUNCTION
+  crc: 0x8fe6df65
+  type_id: 0x21bbc384
+  full_name: "drm_of_get_dsi_bus"
+}
+elf_symbol {
   id: 0x1deac69a
   name: "drm_of_lvds_get_data_mapping"
   is_defined: true
@@ -486537,6 +486551,7 @@ interface {
   symbol_id: 0xd479c471
   symbol_id: 0x3a2aa84b
   symbol_id: 0x9c11760d
+  symbol_id: 0xc3dad4e3
   symbol_id: 0x1deac69a
   symbol_id: 0xc73568f4
   symbol_id: 0x704c5357
