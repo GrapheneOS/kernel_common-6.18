@@ -581,6 +581,14 @@ static void pci_pm_default_resume(struct pci_dev *pci_dev)
 static void pci_pm_default_resume_early(struct pci_dev *pci_dev)
 {
 	pci_pm_power_up_and_verify_state(pci_dev);
+	/*
+	 * If the device is inaccessible, keep the saved state for later.
+	 * Restoring MSI-X state accesses the memory space of the device,
+	 * which can be fatal while the link is down.
+	 */
+	if (pci_dev->current_state == PCI_D3cold)
+		return;
+
 	pci_restore_state(pci_dev);
 	pci_pme_restore(pci_dev);
 }
