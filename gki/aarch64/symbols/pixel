@@ -271,6 +271,7 @@
   cpufreq_get
   cpufreq_get_driver_data
   cpufreq_policy_transition_delay_us
+  cpufreq_pressure
   cpufreq_quick_get
   cpufreq_register_driver
   cpufreq_register_governor
@@ -638,6 +639,7 @@
   dma_buf_vunmap
   dma_buf_vunmap_unlocked
   dma_contiguous_default_area
+  dmaengine_get_unmap_data
   dmaengine_unmap_put
   dma_fence_add_callback
   dma_fence_allocate_private_stub
@@ -691,6 +693,7 @@
   __dma_sync_sg_for_device
   __dma_sync_single_for_cpu
   __dma_sync_single_for_device
+  dma_sync_wait
   dma_unmap_page_attrs
   dma_unmap_resource
   dma_unmap_sg_attrs
@@ -1359,6 +1362,7 @@
   iommu_attach_device
   iommu_attach_device_pasid
   iommu_attach_group
+  iommu_attach_handle_get
   iommu_detach_device
   iommu_detach_device_pasid
   iommu_device_register
@@ -1425,6 +1429,7 @@
   irq_work_sync
   is_midr_in_range_list
   is_vmalloc_addr
+  is_wrapfd_file
   jiffies
   jiffies_to_msecs
   jiffies_to_usecs
@@ -1867,7 +1872,9 @@
   panic
   panic_notifier_list
   param_array_ops
+  param_get_bool
   param_get_int
+  param_get_string
   param_get_uint
   param_ops_bool
   param_ops_byte
@@ -1878,6 +1885,8 @@
   param_ops_uint
   param_ops_ullong
   param_ops_ulong
+  param_set_bool
+  param_set_copystring
   param_set_uint_minmax
   path_put
   pci_alloc_irq_vectors
@@ -1910,6 +1919,7 @@
   pci_get_device
   pci_get_domain_bus_and_slot
   pci_get_slot
+  pci_host_handle_link_down
   pci_load_and_free_saved_state
   pci_load_saved_state
   pci_lock_rescan_remove
@@ -2677,7 +2687,10 @@
   __traceiter_android_rvh_get_nohz_timer_target
   __traceiter_android_rvh_gup_longterm_locked
   __traceiter_android_rvh_hw_protection_shutdown
+  __traceiter_android_rvh_iommu_alloc_insert_iova
   __traceiter_android_rvh_iommu_dma_info_to_prot
+  __traceiter_android_rvh_iommu_iovad_init_alloc_algo
+  __traceiter_android_rvh_iommu_limit_align_shift
   __traceiter_android_rvh_irqs_disable
   __traceiter_android_rvh_irqs_enable
   __traceiter_android_rvh_madvise_pageout_begin
@@ -2844,7 +2857,10 @@
   __tracepoint_android_rvh_get_nohz_timer_target
   __tracepoint_android_rvh_gup_longterm_locked
   __tracepoint_android_rvh_hw_protection_shutdown
+  __tracepoint_android_rvh_iommu_alloc_insert_iova
   __tracepoint_android_rvh_iommu_dma_info_to_prot
+  __tracepoint_android_rvh_iommu_iovad_init_alloc_algo
+  __tracepoint_android_rvh_iommu_limit_align_shift
   __tracepoint_android_rvh_irqs_disable
   __tracepoint_android_rvh_irqs_enable
   __tracepoint_android_rvh_madvise_pageout_begin
@@ -3282,6 +3298,14 @@
   wireless_nlevent_flush
   woken_wake_function
   work_busy
+  wrapfd_acquire_ownership
+  wrapfd_add_listener
+  wrapfd_allow_guests
+  wrapfd_del_listener
+  wrapfd_get_mappable
+  wrapfd_prohibit_guests
+  wrapfd_put_mappable
+  wrapfd_release_ownership
   ww_mutex_lock
   ww_mutex_unlock
   x509_load_certificate_list

@@ -100,6 +100,7 @@ _ARM64_GKI_MODULES_LIST = [
     # keep sorted
     "arch/arm64/geniezone/gzvm.ko",
     "drivers/char/hw_random/cctrng.ko",
+    "drivers/firmware/arm_scmi/transports/scmi_transport_virtio.ko",
     "drivers/hwtracing/coresight/coresight.ko",
     "drivers/hwtracing/coresight/coresight-etm4x.ko",
     "drivers/hwtracing/coresight/coresight-funnel.ko",

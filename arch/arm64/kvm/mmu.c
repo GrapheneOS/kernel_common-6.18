@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/hugetlb.h>
 #include <linux/interval_tree_generic.h>
+#include <linux/pagemap.h>
 #include <linux/sched/signal.h>
 #include <trace/events/kvm.h>
 #include <asm/acpi.h>
@@ -1027,12 +1028,6 @@ out_destroy_pgtable:
 out_free_pgtable:
 	kfree(pgt);
 	return err;
-}
-
-void kvm_uninit_stage2_mmu(struct kvm *kvm)
-{
-	kvm_free_stage2_pgd(&kvm->arch.mmu);
-	kvm_mmu_free_memory_cache(&kvm->arch.mmu.split_page_cache);
 }
 
 static void stage2_unmap_memslot(struct kvm *kvm,
@@ -2132,6 +2127,36 @@ void pkvm_release_ppage(struct kvm_pinned_page *ppage, bool dirty)
 	}
 }
 
+/*
+ * Synchronise the folios with truncate_inode_partial_folio(). After this
+ * function returns, the latter will observe the pin on the folio and will
+ * fall back on the host stage-2 fault robust slow path.
+ */
+static int pkvm_sync_folios(struct list_head *ppages)
+{
+	struct kvm_pinned_page *ppage;
+	struct folio *folio = NULL;
+
+	list_for_each_entry(ppage, ppages, list_node) {
+		struct page *page = pfn_to_page(ppage->pfn);
+		int ret;
+
+		if (folio == page_folio(page))
+			continue;
+
+		folio = page_folio(page);
+		if (!folio_test_swapbacked(folio))
+			continue;
+
+		ret = folio_lock_killable(folio);
+		if (ret)
+			return ret;
+		folio_unlock(folio);
+	}
+
+	return 0;
+}
+
 static int pkvm_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa, size_t size,
 			  struct kvm_memory_slot *memslot)
 {
@@ -2191,6 +2216,10 @@ donation:
 		ret = 0;
 		goto free_pages;
 	}
+
+	ret = pkvm_sync_folios(&ppages);
+	if (ret)
+		goto free_ppages;
 
 	ret = __pkvm_topup_stage2_memcache(vcpu, &ppages);
 	if (ret)

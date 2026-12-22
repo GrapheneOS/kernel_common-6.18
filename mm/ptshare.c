@@ -13,6 +13,8 @@
  * Author: Kalesh Singh <kaleshsingh@google.com>
  */
 #include <linux/ptshare.h>
+#include <linux/blkdev.h>
+#include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/mmap_lock.h>
@@ -29,8 +31,12 @@
 #include <linux/page_size_compat_defs.h>
 #include <linux/mman.h>
 #include <linux/pgalloc.h>
+#include <linux/rmap.h>
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
+#ifdef CONFIG_ARM64
+#include <asm/ptshare.h>
+#endif
 
 #include "internal.h"
 
@@ -61,6 +67,478 @@ static struct mem_cgroup *ptshare_get_shadow_memcg(struct ptshare_desc *desc)
 #else
 	return get_mem_cgroup_from_mm(desc->ptshare_mm);
 #endif
+}
+
+static bool ptshare_client_matches_shadow(const struct vm_area_struct *cvma,
+					  const struct vm_area_struct *shadow_vma,
+					  const struct ptshare_desc *desc)
+{
+	/*
+	 * __ptshare_unshare_vma() completes its PMD clear, synchronous
+	 * flush_tlb_range(), and descriptor clear before clearing
+	 * VM_PT_SHARED, so skipping a VMA without VM_PT_SHARED is safe.
+	 */
+	if (!vma_is_ptshare_client(cvma))
+		return false;
+
+	/*
+	 * Pairs with smp_store_release() in vma_set_ptshare_desc(). Orders
+	 * reads of cvma after __ptshare_install_vma() initialization on match,
+	 * and orders later folio freeing after __ptshare_unshare_vma()'s
+	 * detach flush if VM_PT_SHARED has not been cleared yet.
+	 */
+	if (smp_load_acquire(&cvma->__vm_ptshare_desc) != desc)
+		return false;
+
+	return READ_ONCE(cvma->vm_start) == shadow_vma->vm_start &&
+	       READ_ONCE(cvma->vm_end) == shadow_vma->vm_end;
+}
+
+static unsigned long
+ptshare_walk_clients(struct vm_area_struct *shadow_vma, unsigned long start,
+		     unsigned long end,
+		     void (*fn)(struct vm_area_struct *cvma, void *arg),
+		     void *arg)
+{
+	struct ptshare_desc *desc;
+	struct address_space *mapping;
+	struct vm_area_struct *cvma;
+	pgoff_t pgoff_start, pgoff_end;
+	unsigned long nr = 0;
+
+	start = max(start, shadow_vma->vm_start);
+	end = min(end, shadow_vma->vm_end);
+	if (start >= end)
+		return 0;
+
+	desc = rcu_dereference_raw(shadow_vma->vm_mm->ptshare_desc);
+	if (WARN_ON_ONCE(!desc) || WARN_ON_ONCE(!shadow_vma->vm_file))
+		return 0;
+
+	mapping = shadow_vma->vm_file->f_mapping;
+	i_mmap_assert_locked(mapping);
+
+	pgoff_start = shadow_vma->vm_pgoff +
+		      ((start - shadow_vma->vm_start) >> PAGE_SHIFT);
+	pgoff_end = shadow_vma->vm_pgoff +
+		    ((end - shadow_vma->vm_start - 1) >> PAGE_SHIFT);
+
+	vma_interval_tree_foreach(cvma, &mapping->i_mmap,
+				  pgoff_start, pgoff_end) {
+		if (!ptshare_client_matches_shadow(cvma, shadow_vma, desc))
+			continue;
+		fn(cvma, arg);
+		nr++;
+	}
+
+	return nr;
+}
+
+#ifdef CONFIG_ARM64
+static void ptshare_flush_client_mm_nosync(struct vm_area_struct *cvma,
+					   void *arg)
+{
+	__flush_tlb_mm_nosync(cvma->vm_mm);
+}
+
+static bool ptshare_arm64_flush_range_nosync(struct vm_area_struct *shadow_vma,
+					     unsigned long start,
+					     unsigned long end,
+					     unsigned long stride,
+					     bool last_level, int tlb_level)
+{
+	if (start >= end)
+		return false;
+
+	if (last_level && (end - start) == PAGE_SIZE) {
+		__flush_tlb_page_all_asids_nosync(start);
+		return true;
+	}
+
+	if (__flush_tlb_range_all_asids_nosync(start, end, stride,
+					       last_level, tlb_level))
+		return true;
+
+	return ptshare_walk_clients(shadow_vma, start, end,
+				    ptshare_flush_client_mm_nosync, NULL) != 0;
+}
+
+static void ptshare_arm64_flush_range(struct vm_area_struct *shadow_vma,
+				      unsigned long start, unsigned long end,
+				      unsigned long stride, bool last_level,
+				      int tlb_level)
+{
+	if (ptshare_arm64_flush_range_nosync(shadow_vma, start, end, stride,
+					     last_level, tlb_level))
+		__tlbi_sync_s1ish_batch();
+}
+
+static void ptshare_mark_vma_tlb_batched(struct vm_area_struct *shadow_vma)
+{
+	atomic_t *counter = vma_ptshare_tlb_batched(shadow_vma);
+	int batch;
+
+	if (!counter)
+		return;
+
+	/*
+	 * The dsb(ishst) in ptshare_arm64_flush_range_nosync() already orders
+	 * the prior PTE clear before this counter update in both hardware and
+	 * the compiler. Any concurrent flusher on another PTE page observing
+	 * the new generation therefore cannot issue its full-VMA TLBI while a
+	 * page-table walk could still refill the cleared PTE. Flushers on the
+	 * same PTE page serialize on PTL.
+	 */
+	batch = atomic_read(counter);
+retry:
+	if ((batch & TLB_FLUSH_BATCH_PENDING_MASK) >
+	    TLB_FLUSH_BATCH_PENDING_LARGE) {
+		if (!atomic_try_cmpxchg(counter, &batch, 1))
+			goto retry;
+	} else {
+		atomic_inc(counter);
+	}
+}
+
+static void ptshare_arch_flush_page(struct vm_area_struct *shadow_vma,
+				    unsigned long address)
+{
+	__flush_tlb_page_all_asids_nosync(address);
+	__tlbi_sync_s1ish_batch();
+}
+
+static void ptshare_arch_flush_tlb_range(struct vm_area_struct *shadow_vma,
+					 unsigned long start, unsigned long end)
+{
+	ptshare_arm64_flush_range(shadow_vma, start, end, PAGE_SIZE, true, 3);
+}
+
+static void ptshare_arch_flush_page_young(struct vm_area_struct *shadow_vma,
+					  unsigned long address)
+{
+	/*
+	 * Match arm64 __ptep_clear_flush_young(), which elides the trailing
+	 * completion barrier when clearing the accessed bit.
+	 */
+	__flush_tlb_page_all_asids_nosync(address);
+}
+
+static void ptshare_arch_set_tlb_ubc_pending(struct vm_area_struct *shadow_vma,
+					     pte_t pteval,
+					     unsigned long start,
+					     unsigned long end)
+{
+	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
+
+	if (!pte_accessible(shadow_vma->vm_mm, pteval))
+		return;
+
+	if (!ptshare_arm64_flush_range_nosync(shadow_vma, start, end,
+					      PAGE_SIZE, true, 3))
+		return;
+
+	tlb_ubc->flush_required = true;
+	ptshare_mark_vma_tlb_batched(shadow_vma);
+
+	if (pte_dirty(pteval))
+		tlb_ubc->writable = true;
+}
+
+static void
+ptshare_arch_flush_batched_pending(struct vm_area_struct *shadow_vma)
+{
+	atomic_t *counter = vma_ptshare_tlb_batched(shadow_vma);
+	int batch, pending, flushed;
+
+	if (!counter)
+		return;
+
+	batch = atomic_read(counter);
+	pending = batch & TLB_FLUSH_BATCH_PENDING_MASK;
+	flushed = batch >> TLB_FLUSH_BATCH_FLUSHED_SHIFT;
+	if (pending == flushed)
+		return;
+
+	/* Shared PTEs are base-page (level-3) mappings only. */
+	ptshare_arm64_flush_range(shadow_vma, shadow_vma->vm_start,
+				  shadow_vma->vm_end, PAGE_SIZE, true, 3);
+
+	/*
+	 * Ignore a failed cmpxchg. Either reclaim incremented the pending
+	 * generation (leaving a mismatch so the next zap will flush the new
+	 * batch), or another zap already updated the flushed generation to
+	 * match.
+	 */
+	atomic_cmpxchg(counter, batch,
+		       pending | (pending << TLB_FLUSH_BATCH_FLUSHED_SHIFT));
+}
+
+static void ptshare_arch_flush_range(struct vm_area_struct *shadow_vma,
+				     unsigned long start, unsigned long end,
+				     struct mmu_gather *tlb)
+{
+	ptshare_arm64_flush_range(shadow_vma, start, end,
+				  tlb_get_unmap_size(tlb),
+				  !(tlb->freed_tables || tlb->unshared_tables),
+				  tlb_get_level(tlb));
+}
+#else
+struct ptshare_range_flush_arg {
+	struct mmu_gather *tlb;
+	unsigned long start;
+	unsigned long end;
+};
+
+struct ptshare_tlb_ubc_arg {
+	pte_t pteval;
+	unsigned long start;
+	unsigned long end;
+};
+
+static void ptshare_flush_client_page(struct vm_area_struct *cvma, void *arg)
+{
+	unsigned long address = *(unsigned long *)arg;
+
+	flush_tlb_page(cvma, address);
+}
+
+static void ptshare_set_tlb_ubc_client(struct vm_area_struct *cvma, void *arg)
+{
+	struct ptshare_tlb_ubc_arg *ubc = arg;
+
+	set_tlb_ubc_flush_pending(cvma->vm_mm, ubc->pteval, ubc->start,
+				  ubc->end);
+}
+
+static void ptshare_flush_client_batched_pending(struct vm_area_struct *cvma,
+						 void *arg)
+{
+	flush_tlb_batched_pending(cvma->vm_mm);
+}
+
+static void ptshare_flush_client_range(struct vm_area_struct *cvma, void *arg)
+{
+	struct ptshare_range_flush_arg *range = arg;
+
+#ifdef CONFIG_X86
+	flush_tlb_mm_range(cvma->vm_mm, range->start, range->end, PAGE_SHIFT,
+			   range->tlb ? range->tlb->freed_tables : false);
+#else
+	flush_tlb_range(cvma, range->start, range->end);
+#endif
+}
+
+static void ptshare_arch_flush_page(struct vm_area_struct *shadow_vma,
+				    unsigned long address)
+{
+	ptshare_walk_clients(shadow_vma, address, address + PAGE_SIZE,
+			     ptshare_flush_client_page, &address);
+}
+
+static void ptshare_arch_flush_range(struct vm_area_struct *shadow_vma,
+				     unsigned long start, unsigned long end,
+				     struct mmu_gather *tlb);
+
+static void ptshare_arch_flush_tlb_range(struct vm_area_struct *shadow_vma,
+					 unsigned long start, unsigned long end)
+{
+	ptshare_arch_flush_range(shadow_vma, start, end, NULL);
+}
+
+static void ptshare_arch_flush_page_young(struct vm_area_struct *shadow_vma,
+					  unsigned long address)
+{
+	/* x86 omits TLB invalidation when clearing the accessed bit. */
+	if (IS_ENABLED(CONFIG_X86))
+		return;
+
+	ptshare_walk_clients(shadow_vma, address, address + PAGE_SIZE,
+			     ptshare_flush_client_page, &address);
+}
+
+static void ptshare_arch_set_tlb_ubc_pending(struct vm_area_struct *shadow_vma,
+					     pte_t pteval,
+					     unsigned long start,
+					     unsigned long end)
+{
+	struct ptshare_tlb_ubc_arg arg = {
+		.pteval = pteval,
+		.start = start,
+		.end = end,
+	};
+
+	ptshare_walk_clients(shadow_vma, start, end,
+			     ptshare_set_tlb_ubc_client, &arg);
+}
+
+static void
+ptshare_arch_flush_batched_pending(struct vm_area_struct *shadow_vma)
+{
+	ptshare_walk_clients(shadow_vma, shadow_vma->vm_start,
+			     shadow_vma->vm_end,
+			     ptshare_flush_client_batched_pending, NULL);
+}
+
+static void ptshare_arch_flush_range(struct vm_area_struct *shadow_vma,
+				     unsigned long start, unsigned long end,
+				     struct mmu_gather *tlb)
+{
+	struct ptshare_range_flush_arg range = {
+		.tlb = tlb,
+		.start = start,
+		.end = end,
+	};
+
+	ptshare_walk_clients(shadow_vma, start, end,
+			     ptshare_flush_client_range, &range);
+}
+#endif
+
+static bool ptshare_shadow_vma_live(const struct vm_area_struct *shadow_vma)
+{
+	if (WARN_ON_ONCE(!vma_is_ptshare_shadow(shadow_vma)))
+		return false;
+
+	if (ptshare_shadow_vma_detached(shadow_vma))
+		return false;
+
+	if (WARN_ON_ONCE(!shadow_vma->vm_file))
+		return false;
+
+	i_mmap_assert_locked(shadow_vma->vm_file->f_mapping);
+
+	return true;
+}
+
+static bool ptshare_addr_in_vma(const struct vm_area_struct *shadow_vma,
+				unsigned long address)
+{
+	return address >= shadow_vma->vm_start &&
+	       address < shadow_vma->vm_end;
+}
+
+/**
+ * __ptshare_flush_tlb_page - Flush one page across a shadow VMA's clients
+ * @shadow_vma: Shadow VMA covering the shared page table.
+ * @address: User virtual address of the page to flush.
+ *
+ * Context: Caller holds the shared mapping's i_mmap_rwsem.
+ */
+void __ptshare_flush_tlb_page(struct vm_area_struct *shadow_vma,
+			      unsigned long address)
+{
+	if (!ptshare_shadow_vma_live(shadow_vma) ||
+	    !ptshare_addr_in_vma(shadow_vma, address))
+		return;
+
+	ptshare_arch_flush_page(shadow_vma, address);
+}
+
+/**
+ * __ptshare_flush_tlb_range - Flush a range across a shadow VMA's clients
+ * @shadow_vma: Shadow VMA covering the shared page table.
+ * @start: Start of the user virtual-address range to flush.
+ * @end: End of the user virtual-address range to flush.
+ *
+ * Context: Caller holds the shared mapping's i_mmap_rwsem.
+ */
+void __ptshare_flush_tlb_range(struct vm_area_struct *shadow_vma,
+			       unsigned long start, unsigned long end)
+{
+	if (!ptshare_shadow_vma_live(shadow_vma))
+		return;
+
+	start = max(start, shadow_vma->vm_start);
+	end = min(end, shadow_vma->vm_end);
+	if (start >= end)
+		return;
+
+	ptshare_arch_flush_tlb_range(shadow_vma, start, end);
+}
+
+/**
+ * __ptshare_flush_tlb_page_young - Flush TLB for an aged page in a shadow VMA
+ * @shadow_vma: Shadow VMA whose shared PTE accessed bit was cleared.
+ * @address: User virtual address of the aged page.
+ *
+ * Context: Caller holds the shared mapping's i_mmap_rwsem.
+ */
+void __ptshare_flush_tlb_page_young(struct vm_area_struct *shadow_vma,
+				    unsigned long address)
+{
+	if (!ptshare_shadow_vma_live(shadow_vma) ||
+	    !ptshare_addr_in_vma(shadow_vma, address))
+		return;
+
+	ptshare_arch_flush_page_young(shadow_vma, address);
+}
+
+/**
+ * __ptshare_set_tlb_ubc_flush_pending - Queue a batched unmap flush for clients
+ * @shadow_vma: Shadow VMA whose shared PTEs were cleared.
+ * @pteval: PTE value before it was cleared.
+ * @start: Start of the unmapped user virtual-address range.
+ * @end: End of the unmapped user virtual-address range.
+ *
+ * Context: Caller holds the PTE lock and the shared mapping's i_mmap_rwsem.
+ */
+void __ptshare_set_tlb_ubc_flush_pending(struct vm_area_struct *shadow_vma,
+					 pte_t pteval, unsigned long start,
+					 unsigned long end)
+{
+	if (!ptshare_shadow_vma_live(shadow_vma))
+		return;
+
+	start = max(start, shadow_vma->vm_start);
+	end = min(end, shadow_vma->vm_end);
+	if (start >= end)
+		return;
+
+	ptshare_arch_set_tlb_ubc_pending(shadow_vma, pteval, start, end);
+}
+
+/**
+ * __ptshare_flush_tlb_batched_pending - Drain batched TLB flushes for clients
+ * @shadow_vma: Shadow VMA covering the shared page table.
+ *
+ * Context: Caller holds the PTE lock, plus i_mmap_rwsem when @shadow_vma is
+ * attached.
+ */
+void __ptshare_flush_tlb_batched_pending(struct vm_area_struct *shadow_vma)
+{
+	if (!ptshare_shadow_vma_live(shadow_vma))
+		return;
+
+	ptshare_arch_flush_batched_pending(shadow_vma);
+}
+
+/**
+ * ptshare_tlb_flush - Flush an mmu_gather range across a shadow VMA's clients
+ * @tlb: Active mmu_gather for a shadow MM.
+ *
+ * Context: Caller holds the shared mapping's i_mmap_rwsem when @tlb->ptshare_vma
+ * still has attached clients.
+ */
+void ptshare_tlb_flush(struct mmu_gather *tlb)
+{
+	struct vm_area_struct *vma = tlb->ptshare_vma;
+	unsigned long start, end;
+
+	if (!vma || !ptshare_shadow_vma_live(vma))
+		return;
+
+	if (tlb->fullmm || tlb->need_flush_all) {
+		start = vma->vm_start;
+		end = vma->vm_end;
+	} else {
+		start = max(tlb->start, vma->vm_start);
+		end = min(tlb->end, vma->vm_end);
+	}
+
+	if (start >= end)
+		return;
+
+	ptshare_arch_flush_range(vma, start, end, tlb);
 }
 
 static struct ptshare_desc *ptshare_alloc_desc(void)
@@ -164,7 +642,14 @@ static struct mm_struct *ptshare_creator_shadow_mm(struct mm_struct *mm)
 {
 	struct ptshare_desc *desc;
 
-	if (!mm_flags_test(MMF_PTSHARE_CREATOR, mm))
+	/*
+	 * Require CAP_SYS_ADMIN alongside MMF_PTSHARE_CREATOR so callers that
+	 * dropped privileges cannot access the shadow mm during VA selection.
+	 * Use has_capability_noaudit() to avoid LSM audit denials and setting
+	 * PF_SUPERPRIV before __ptshare_validate_mmap() validates the request.
+	 */
+	if (!mm_flags_test(MMF_PTSHARE_CREATOR, mm) ||
+	    !has_capability_noaudit(current, CAP_SYS_ADMIN))
 		return NULL;
 
 	desc = rcu_dereference_protected(mm->ptshare_desc,
@@ -328,38 +813,61 @@ int __ptshare_validate_mmap(struct file *file, unsigned long addr,
 		     !IS_ALIGNED(len, PMD_SIZE)))
 		return -EINVAL;
 
+	desc = rcu_dereference_protected(current->mm->ptshare_desc,
+					 lockdep_is_held(&current->mm->mmap_lock));
+
+	/*
+	 * Only the mm that created the sharing domain sets MMF_PTSHARE_CREATOR.
+	 * Child mms inherit desc without MMF_PTSHARE_CREATOR and cannot add
+	 * mappings to the domain. Reject child mms before
+	 * capable(CAP_SYS_ADMIN) to avoid spurious LSM audit denials and
+	 * setting PF_SUPERPRIV.
+	 */
+	if (desc && !mm_flags_test(MMF_PTSHARE_CREATOR, current->mm))
+		return -EPERM;
+
+	/*
+	 * Restrict creating or extending a page table sharing domain to
+	 * CAP_SYS_ADMIN to limit the attack surface. Keep this check after the
+	 * -EINVAL checks above so invalid requests still return -EINVAL without
+	 * triggering an LSM audit denial or setting PF_SUPERPRIV.
+	 */
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
 	/*
 	 * With page size emulation (x86_64 page_shift=), a read fault between
 	 * the real PAGE_SIZE-aligned EOF and the emulated __PAGE_SIZE-aligned
 	 * EOF maps the zero page (VM_FAULT_NEED_ANONPAGE), and nothing zaps
 	 * that PTE when the file grows. In a shared page table, that stale
 	 * PTE would be seen by every process in the domain. Fall back to
-	 * private page tables here, after the file, flag, and alignment checks
-	 * above have already validated the request.
+	 * private page tables only after the argument, creator, and
+	 * CAP_SYS_ADMIN checks succeed, so callers failing those checks get an
+	 * error instead of silently receiving private page tables.
 	 */
 	if (__PAGE_SIZE != PAGE_SIZE) {
 		*vm_flags &= ~VM_PT_SHARED;
 		return 0;
 	}
 
-	desc = rcu_dereference_protected(current->mm->ptshare_desc,
-					 lockdep_is_held(&current->mm->mmap_lock));
+	/*
+	 * Holding mmap_lock for write here and in __mmu_notifier_register(),
+	 * which checks ptshare_allow_mmu_notifier(), serializes page table
+	 * sharing against notifier registration. mm_has_notifiers() stays true
+	 * until __mmdrop() even after all notifiers unregister, so this also
+	 * rejects sharing on MMs where an interval notifier could later attach
+	 * without calling __mmu_notifier_register() or taking mmap_lock.
+	 */
+	if (mm_has_notifiers(current->mm))
+		return -EBUSY;
 
 	/*
-	 * No domain exists yet, so there is no domain creator to verify and no
-	 * shadow VMA overlap to check here. ptshare_install_vma() creates the
-	 * domain when the VMA is installed.
+	 * No domain exists yet, so there is no shadow VMA overlap to check
+	 * here. ptshare_install_vma() creates the domain when the VMA is
+	 * installed.
 	 */
 	if (!desc)
 		return 0;
-
-	/*
-	 * Only the mm that created the domain gets MMF_PTSHARE_CREATOR.
-	 * Forked children inherit the domain without that flag and cannot
-	 * map new client VMAs into it.
-	 */
-	if (!mm_flags_test(MMF_PTSHARE_CREATOR, current->mm))
-		return -EPERM;
 
 	/*
 	 * Refuse a request that overlaps an existing shadow VMA so a mapping
@@ -445,6 +953,7 @@ static struct vm_area_struct *ptshare_alloc_shadow_vma(struct vm_area_struct *vm
 	/* VM_PT_SHARED marks client VMAs only. */
 	vm_flags_init(ptshare_vma, vma->vm_flags & ~VM_PT_SHARED);
 	refcount_set(vma_ptshare_refcount(ptshare_vma), 1);
+	atomic_set(vma_ptshare_tlb_batched(ptshare_vma), 0);
 
 	return ptshare_vma;
 }
@@ -855,6 +1364,102 @@ static void ptshare_unbind_active_memcg(struct mem_cgroup *memcg,
 	mem_cgroup_put(memcg);
 }
 
+static bool ptshare_can_map_eof_zeropage(struct vm_fault *vmf,
+					 struct mm_struct *client_mm)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	pgoff_t max_idx, eof_pages, fault_pages;
+	struct super_block *sb;
+	struct inode *inode;
+	loff_t size;
+
+	if (WARN_ON_ONCE(!vma->vm_file))
+		return false;
+
+	/* Do not map zero pages into executable VMAs. */
+	if (vma->vm_flags & VM_EXEC)
+		return false;
+
+	if (mm_forbids_zeropage(client_mm))
+		return false;
+
+	/*
+	 * Require an fs-verity inode or a read-only filesystem on a read-only
+	 * block device so normal writes and remounts cannot change the file
+	 * size. Otherwise, growing the file could leave stale zero PTEs over
+	 * new data, and truncating it could leave zero PTEs masking SIGBUS.
+	 */
+	inode = file_inode(vma->vm_file);
+	sb = inode->i_sb;
+	if (!IS_VERITY(inode) &&
+	    !(sb_rdonly(sb) && sb->s_bdev && bdev_read_only(sb->s_bdev)))
+		return false;
+
+	size = i_size_read(inode);
+	if (size <= 0)
+		return false;
+
+	/*
+	 * Do not map zero pages for faults within the file size, so in-bounds
+	 * failures such as I/O or fs-verity errors still deliver SIGBUS.
+	 */
+	max_idx = DIV_ROUND_UP_ULL((u64)size, PAGE_SIZE);
+	if (vmf->pgoff < max_idx)
+		return false;
+
+	/*
+	 * Allow zero pages only in the past-EOF tail of the PMD containing
+	 * the last file page, and reject VMAs starting at or past EOF.
+	 * Because vma->vm_start is PMD-aligned, subtracting vma->vm_pgoff
+	 * measures eof_pages and fault_pages from a PMD boundary even when
+	 * vma->vm_pgoff is non-zero. Since fault_pages >= eof_pages here,
+	 * the comparison returns false for faults in later PMDs and whenever
+	 * the last file page already ends a PMD.
+	 */
+	if (max_idx <= vma->vm_pgoff)
+		return false;
+
+	eof_pages = max_idx - vma->vm_pgoff;
+	fault_pages = vmf->pgoff - vma->vm_pgoff;
+
+	return fault_pages < round_up(eof_pages, PTRS_PER_PTE);
+}
+
+static vm_fault_t ptshare_map_eof_zeropage(struct vm_fault *vmf,
+					   struct mm_struct *client_mm)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	pte_t entry;
+
+	if (!ptshare_can_map_eof_zeropage(vmf, client_mm))
+		return VM_FAULT_SIGBUS;
+
+	if (pte_alloc(mm, vmf->pmd))
+		return VM_FAULT_OOM;
+
+	entry = pte_mkspecial(pte_wrprotect(pfn_pte(my_zero_pfn(vmf->address),
+						    vma->vm_page_prot)));
+	vmf->pte = pte_offset_map_lock(mm, vmf->pmd, vmf->address, &vmf->ptl);
+	if (!vmf->pte) {
+		/*
+		 * Return 0 without installing a PTE so the faulting access
+		 * retries if *vmf->pmd changed concurrently.
+		 */
+		return 0;
+	}
+
+	if (pte_none(ptep_get(vmf->pte))) {
+		set_pte_at(mm, vmf->address, vmf->pte, entry);
+		update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
+	} else {
+		update_mmu_tlb(vma, vmf->address, vmf->pte);
+	}
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+
+	return 0;
+}
+
 /**
  * ptshare_handle_mm_fault - Fault in a client VMA through the shadow MM
  * @vmf: The fault on the client VMA, with vmf->pmd pointing to the
@@ -955,6 +1560,8 @@ vm_fault_t ptshare_handle_mm_fault(struct vm_fault *vmf)
 	}
 
 	ret = handle_pte_fault(&ptshare_vmf);
+	if (unlikely(ret == VM_FAULT_SIGBUS))
+		ret = ptshare_map_eof_zeropage(&ptshare_vmf, vmf->vma->vm_mm);
 
 	/*
 	 * Count the client PMD in the shadow PTE table, then point the empty

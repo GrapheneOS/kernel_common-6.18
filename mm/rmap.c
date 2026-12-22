@@ -649,18 +649,8 @@ void try_to_unmap_flush_dirty(void)
 		try_to_unmap_flush();
 }
 
-/*
- * Bits 0-14 of mm->tlb_flush_batched record pending generations.
- * Bits 16-30 of mm->tlb_flush_batched bit record flushed generations.
- */
-#define TLB_FLUSH_BATCH_FLUSHED_SHIFT	16
-#define TLB_FLUSH_BATCH_PENDING_MASK			\
-	((1 << (TLB_FLUSH_BATCH_FLUSHED_SHIFT - 1)) - 1)
-#define TLB_FLUSH_BATCH_PENDING_LARGE			\
-	(TLB_FLUSH_BATCH_PENDING_MASK / 2)
-
-static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
-		unsigned long start, unsigned long end)
+void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
+			       unsigned long start, unsigned long end)
 {
 	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
 	int batch;
@@ -709,6 +699,13 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
 	if (!(flags & TTU_BATCH_FLUSH))
 		return false;
 
+	/*
+	 * Shadow MMs have an empty mm_cpumask(), which would make x86 reject
+	 * batching. Defer so client TLB flushes can coalesce.
+	 */
+	if (unlikely(mm_is_ptshare_shadow(mm)))
+		return true;
+
 	return arch_tlbbatch_should_defer(mm);
 }
 
@@ -744,11 +741,6 @@ void flush_tlb_batched_pending(struct mm_struct *mm)
 	}
 }
 #else
-static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
-		unsigned long start, unsigned long end)
-{
-}
-
 static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
 {
 	return false;
@@ -892,7 +884,7 @@ static bool folio_referenced_one(struct folio *folio,
 			if (lru_gen_look_around(&pvmw))
 				referenced++;
 		} else if (pvmw.pte) {
-			bool young = false;
+			bool young;
 
 			/*
 			 * PFN swap PTEs, such as device-exclusive ones, that
@@ -900,9 +892,11 @@ static bool folio_referenced_one(struct folio *folio,
 			 * The MMU notifier takes care of any device aspects.
 			 */
 			if (pte_present(pteval))
-				young = ptep_clear_flush_young(vma, address, pvmw.pte);
-			young |= mmu_notifier_clear_flush_young(vma->vm_mm, address,
-							      address + PAGE_SIZE);
+				young = ptshare_ptep_clear_flush_young_notify(vma, address,
+									      pvmw.pte);
+			else
+				young = mmu_notifier_clear_flush_young(vma->vm_mm, address,
+								       address + PAGE_SIZE);
 			if (young)
 				referenced++;
 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
@@ -2075,10 +2069,13 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 			 * transition on a cached TLB entry is written through
 			 * and traps if the PTE is unmapped.
 			 */
-			if (should_defer_flush(mm, flags))
-				set_tlb_ubc_flush_pending(mm, pteval, address, end_addr);
-			else
+			if (should_defer_flush(mm, flags)) {
+				if (!ptshare_set_tlb_ubc_flush_pending(vma, pteval,
+								       address, end_addr))
+					set_tlb_ubc_flush_pending(mm, pteval, address, end_addr);
+			} else if (!ptshare_flush_tlb_range(vma, address, end_addr)) {
 				flush_tlb_range(vma, address, end_addr);
+			}
 			if (pte_dirty(pteval))
 				folio_mark_dirty(folio);
 		} else {
@@ -2474,9 +2471,12 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 				 */
 				pteval = ptep_get_and_clear(mm, address, pvmw.pte);
 
-				set_tlb_ubc_flush_pending(mm, pteval, address, address + PAGE_SIZE);
+				if (!ptshare_set_tlb_ubc_flush_pending(vma, pteval, address,
+								       address + PAGE_SIZE))
+					set_tlb_ubc_flush_pending(mm, pteval, address,
+								  address + PAGE_SIZE);
 			} else {
-				pteval = ptep_clear_flush(vma, address, pvmw.pte);
+				pteval = ptshare_ptep_clear_flush(vma, address, pvmw.pte);
 			}
 			if (pte_dirty(pteval))
 				folio_mark_dirty(folio);
