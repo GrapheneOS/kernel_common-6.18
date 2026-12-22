@@ -4118,7 +4118,6 @@ static void scx_root_disable(struct scx_sched *sch)
 	struct scx_exit_info *ei = sch->exit_info;
 	struct scx_task_iter sti;
 	struct task_struct *p;
-	int cpu;
 	int repeat = 0;
 
 	/* guarantee forward progress by bypassing scx_ops */
@@ -4197,15 +4196,6 @@ repeat_iter:
 		goto repeat_iter;
 	}
 	percpu_up_write(&scx_fork_rwsem);
-
-	/*
-	 * Invalidate all the rq clocks to prevent getting outdated
-	 * rq clocks from a previous scx scheduler.
-	 */
-	for_each_possible_cpu(cpu) {
-		struct rq *rq = cpu_rq(cpu);
-		scx_rq_clock_invalidate(rq);
-	}
 
 	/* no task is on scx, turn off all the switches and flush in-progress calls */
 	static_branch_disable(&__scx_enabled);
